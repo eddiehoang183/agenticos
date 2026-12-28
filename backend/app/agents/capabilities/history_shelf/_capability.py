@@ -77,6 +77,7 @@ from app.core.exceptions import AppException
 
 __all__ = [
     "FILTERED_REASON",
+    "RECOVERIES_PER_RUN",
     "RECOVERIES_PER_WINDOW",
     "RECOVERY_WINDOW_SECONDS",
     "SHELF_HANDLER",
@@ -85,6 +86,7 @@ __all__ = [
     "RecoveryBudget",
     "RequestFilteredError",
     "pointer",
+    "refused_pointer",
 ]
 
 logger = logging.getLogger(__name__)
@@ -93,6 +95,12 @@ SHELF_HANDLER = "history_shelf"
 FILTERED_REASON = "request_filtered"
 THRESHOLD_REASON = "threshold"
 
+RECOVERIES_PER_RUN: Final = 6
+"""At most this many filtered requests one run sends again.
+
+A model that keeps producing what the filter matches - the task asks for exactly
+that command - would otherwise spend the whole process's budget on one turn."""
+
 RECOVERIES_PER_WINDOW: Final = 20
 RECOVERY_WINDOW_SECONDS: Final = 300.0
 """At most this many filtered requests are sent again per process in the window.
@@ -100,6 +108,15 @@ RECOVERY_WINDOW_SECONDS: Final = 300.0
 A filter that keeps matching is also a filter keeping score, and some block the
 caller's address after enough hits. Past the budget a refusal is reported at once,
 the way it was before this capability, until the window moves on."""
+
+
+def refused_pointer(part: ToolReturnPart) -> str:
+    """What a call set aside after a filter's refusal reads as: not to be repeated or recalled."""
+    return (
+        f"[Set aside: a network filter in front of the model provider refused a request carrying "
+        f"this {part.tool_name} call or one next to it. Its arguments and result are not shown "
+        f"and cannot be recalled. Do not repeat it as it was.]"
+    )
 
 
 def pointer(part: ToolReturnPart) -> str:
@@ -200,6 +217,7 @@ class HistoryShelf(AbstractCapability[Any]):
     budget: RecoveryBudget = field(default_factory=lambda: _BUDGET, repr=False)
 
     _resends: int = field(default=0, init=False, repr=False)
+    _run_resends: int = field(default=0, init=False, repr=False)
     _pending: _Shelving | None = field(default=None, init=False, repr=False)
     _shelved: dict[str, ShelvedCall] = field(default_factory=dict, init=False, repr=False)
     _toolset: AbstractToolset[Any] | None = field(
@@ -220,6 +238,7 @@ class HistoryShelf(AbstractCapability[Any]):
     async def before_run(self, ctx: RunContext[Any]) -> None:
         """Start every run with the whole ladder: one capability serves a conversation's runs."""
         self._resends = 0
+        self._run_resends = 0
         self._pending = None
 
     async def after_model_request(
@@ -269,7 +288,12 @@ class HistoryShelf(AbstractCapability[Any]):
         if result is None:
             return None
         after = _calls(result.messages)
-        shelved = {call_id: call for call_id, call in before.items() if after.get(call_id) != call}
+        refused = pending.reason == FILTERED_REASON
+        shelved = {
+            call_id: replace(call, refused=refused)
+            for call_id, call in before.items()
+            if after.get(call_id) != call
+        }
         self._shelved.update(shelved)
         await _tell(ctx, pending.reason, len(shelved))
         return result
@@ -288,6 +312,12 @@ class HistoryShelf(AbstractCapability[Any]):
                 extra={"conversation_id": str(conversation), "ray_id": block.ray_id},
             )
             raise RequestFilteredError(block) from error
+        if self._run_resends >= RECOVERIES_PER_RUN:
+            logger.warning(
+                "Request still filtered after this run's resends; reporting the refusal",
+                extra={"conversation_id": str(conversation), "ray_id": block.ray_id},
+            )
+            raise RequestFilteredError(block) from error
         if not self.budget.take(time.monotonic()):
             logger.error(
                 "Filtered-request resends exhausted for this process; reporting the refusal",
@@ -296,6 +326,7 @@ class HistoryShelf(AbstractCapability[Any]):
             raise RequestFilteredError(block) from error
         self._pending = _LADDER[self._resends]
         self._resends += 1
+        self._run_resends += 1
         logger.warning(
             "Request filtered in front of the model provider; sending it again with tool calls set aside",
             extra={
@@ -398,7 +429,7 @@ async def _clear(
         if shelving.keep_turns is None
         else ClearToolResults.keep_pairs,
         clear_tool_inputs=True,
-        placeholder=pointer,
+        placeholder=refused_pointer if shelving.reason == FILTERED_REASON else pointer,
     )
     return await clearing.compact_history(ctx, request)
 
